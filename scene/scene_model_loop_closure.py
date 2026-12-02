@@ -15,6 +15,8 @@ import torch
 
 from poses.feature_detector import DescribedKeypoints
 from utils import split_into_clusters, quat_to_rotmat, rotmat_to_quat
+from scene.lc_correction import sh_rotation_blocks, rotate_sh_
+from scene.lc_fusion import side_masks, find_duplicates, weaker, kill_logit
 
 if TYPE_CHECKING:
     from argparse import Namespace
@@ -72,6 +74,28 @@ class LoopClosureMixin:
                 self.valid_Rt_cache[keyframe.index] = False
             self.update_f(self.keyframes[-1].f)
 
+    @torch.no_grad()
+    def _lc_duplicates(self, params):
+        """E2 step 3: count duplicate Gaussians across the loop among the active set and, with
+        --lc_fuse, remove the weaker copy of each pair (opacity below the pruning threshold)."""
+        if not params or not params.get("old_kf_ids") or not params.get("new_kf_ids"):
+            return
+        h = self.hierarchy
+        n = h.active_gaussians_count
+        g = h.active_gaussians
+        a = self.args
+        ma, mb = side_masks(g["kf_id"]["val"][:n], params["old_kf_ids"], params["new_kf_ids"], a.lc_fuse_kf_margin)
+        pa, pb, info = find_duplicates(g["xyz"]["val"][:n], g["scaling"]["val"][:n], g["rotation"]["val"][:n],
+                                       g["f_dc"]["val"][:n], ma, mb, a.lc_fuse_tau_d, a.lc_fuse_tau_c)
+        info["fused"] = 0
+        if a.lc_fuse and len(pa):
+            kill = weaker(pa, pb, g["opacity"]["val"][:n])
+            g["opacity"]["val"][kill] = kill_logit(a.prune_opacity_threshold)
+            info["fused"] = int(len(kill))
+        params["dup_info"] = info
+        print(f"\n[LC-DUP] active Gaussians near the loop: old side {info['side_a']}, new side {info['side_b']}, "
+              f"duplicate pairs {info['pairs']}, fused {info['fused']}", flush=True)
+
     def apply_loop_closure_to_gaussians(
             self,
             gaussian_relocation_parameters
@@ -124,13 +148,25 @@ class LoopClosureMixin:
             new_scaling = self.log_scaling[affected_gaussian_ids, :] + torch.log(g_scales).unsqueeze(1)
 
             # Update in place
+            rotate_sh = getattr(self.args, "lc_rotate_sh", False)
             with torch.no_grad():
                 self.gaussian_params["xyz"]["val"][affected_gaussian_ids] = new_xyz
                 self.gaussian_params["rotation"]["val"][affected_gaussian_ids] = new_q
                 self.gaussian_params["scaling"]["val"][affected_gaussian_ids] = new_scaling
 
+                # E2: rotate the view-dependent colour with the Gaussian
+                if rotate_sh:
+                    blocks = sh_rotation_blocks(all_dR)
+                    f_rest = self.gaussian_params["f_rest"]["val"]
+                    step = 262144
+                    for a in range(0, len(affected_gaussian_ids), step):
+                        gid = affected_gaussian_ids[a:a + step]
+                        sub = f_rest[gid]
+                        rotate_sh_(sub, blocks, kf_indices[a:a + step])
+                        f_rest[gid] = sub
+
                 # Reset Adam state for the relocated Gaussians.
-                for key in ("xyz", "rotation", "scaling"):
+                for key in ("xyz", "rotation", "scaling") + (("f_rest",) if rotate_sh else ()):
                     for state in self.hierarchy.OPTIM_STATE_ATTRS:
                         if state in self.gaussian_params[key]:
                             self.gaussian_params[key][state][affected_gaussian_ids] = 0
@@ -148,6 +184,12 @@ class LoopClosureMixin:
                 self.valid_Rt_cache[keyframe.index] = False
             if self.args.lc_move_gaussians:
                 self.apply_loop_closure_to_gaussians(relocation_params)
+                self._lc_duplicates(relocation_params)
+
+        # E2: the same correction for the hierarchy nodes held in CPU memory
+        corrector = getattr(self.hierarchy, "lc_corrector", None)
+        if corrector is not None and self.args.lc_move_gaussians:
+            corrector.register_loop(relocation_params, kf_index=len(self.keyframes))
 
     # --- Keyframe Matching / Retrieval ---
 

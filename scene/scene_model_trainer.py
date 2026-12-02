@@ -94,21 +94,49 @@ class GaussianTrainerMixin:
             .float()
             .cuda()
         )
-    def optimization_step(self, keyframe_id=None, finetuning=False):
+    def optimization_step(self, keyframe_id=None, finetuning=False, sharp_only=False):
         if len(self.xyz) == 0:
             return
         # Select which keyframe to train on
         # We train on the latest keyframe with self.use_last_frame_proba probability or a random keyframe otherwise
         last_kf = self.keyframes[-1]
+        if keyframe_id is None and sharp_only:
+            # extra detail step: draw a keyframe mostly among the sharp ones
+            probs = self.training_proba
+            try:
+                sw = self._sharpness_weights(self.args.sharp_extra_gamma)
+                if len(sw) == len(probs):
+                    probs = probs * sw
+            except Exception as e:
+                if not getattr(self, "_sharp_warned", False):
+                    print(f"[SHARP] weights unavailable ({e}); extra steps use i3dgs sampling", flush=True)
+                    self._sharp_warned = True
+            if float(probs.sum()) <= 0:
+                return
+            keyframe_id = torch.multinomial(probs, 1, generator=self.gs_rng).item()
         if keyframe_id is None:
+            sw, w_last = None, 1.0
+            if getattr(self.args, "sharp_gamma", 0.0) > 0:
+                try:
+                    sw = self._sharpness_weights()
+                    w_last = self._sharp_last
+                except Exception as e:          # never let the prior break a run: fall back to i3dgs sampling
+                    if not getattr(self, "_sharp_warned", False):
+                        print(f"[SHARP] disabled after error: {e}", flush=True)
+                        self._sharp_warned = True
+                    sw, w_last = None, 1.0
+            p_last = self.use_last_frame_proba * w_last
             if (
-                np.random.rand() > self.use_last_frame_proba
+                np.random.rand() > p_last
                 or self.last_trained_id == -1
                 or finetuning
                 # A test frame only trains its own pose; skip it once frozen.
                 or (last_kf.is_test and not last_kf.optimize_pose)
             ):
-                keyframe_id = torch.multinomial(self.training_proba, 1, generator=self.gs_rng).item()
+                probs = self.training_proba
+                if sw is not None and len(sw) == len(probs):
+                    probs = probs * sw
+                keyframe_id = torch.multinomial(probs, 1, generator=self.gs_rng).item()
             else:
                 keyframe_id = -1
         keyframe = self.keyframes[keyframe_id]
@@ -139,6 +167,13 @@ class GaussianTrainerMixin:
                 self.lambda_dssim * ssim_loss
                 + (1 - self.lambda_dssim) * l1_loss
             )
+            if (self.args.depth_prior_weight > 0 and not is_test and keyframe.mono_idepth is not None):
+                self._dp_step = getattr(self, "_dp_step", 0) + 1
+                if self._dp_step % max(1, self.args.depth_prior_every) == 0:
+                    d_loss = self._depth_prior_loss(keyframe_id, keyframe,
+                                                    mask if keyframe_mask is not None else None)
+                    if d_loss is not None:
+                        loss = loss + self._depth_prior_lambda(finetuning) * d_loss
 
             loss.backward()
             keyframe.step()  # pose / colour correction
@@ -149,6 +184,118 @@ class GaussianTrainerMixin:
                 )
 
         self.last_trained_id = keyframe_id
+
+    @staticmethod
+    @torch.no_grad()
+    def _laplacian_var(keyframe):
+        """Variance of the Laplacian of the grey image inside the (eroded) mask: a blur score."""
+        img = keyframe.image.float()
+        g = (0.299 * img[0] + 0.587 * img[1] + 0.114 * img[2])[None, None]
+        k = torch.tensor([[0., 1., 0.], [1., -4., 1.], [0., 1., 0.]], device=g.device)[None, None]
+        lap = F.conv2d(g, k)[0, 0]
+        valid = torch.ones_like(lap, dtype=torch.bool)
+        m = getattr(keyframe, "mask", None)
+        if m is not None and m.numel() == g.shape[-2] * g.shape[-1]:
+            m = m.float().to(g.device).reshape(1, 1, *g.shape[-2:])
+            m = -F.max_pool2d(-m, 7, stride=1, padding=3)          # erode: drop the rectification border
+            valid = m[0, 0, 1:-1, 1:-1] > 0.5
+        v = lap[valid]
+        return float(v.var()) if v.numel() > 100 else float(lap.var())
+
+    def sharp_extra_loop(self, n_iters: int):
+        """Extra optimisation steps on mostly sharp keyframes (after the usual steps)."""
+        for _ in range(n_iters):
+            self.optimization_step(sharp_only=True)
+
+    def _sharpness_weights(self, gamma=None):
+        """Per-keyframe training weights w_k = clip((S_k / median of S over +-W neighbouring training keyframes)^gamma,
+        wmin, 1). Relative to temporal neighbours (similar content), so texture does not count as sharpness.
+        Test keyframes keep weight 1. Recomputed when a keyframe is added."""
+        n = len(self.keyframes)
+        g = self.args.sharp_gamma if gamma is None else gamma
+        caches = getattr(self, "_sharp_caches", None)
+        if caches is None:
+            caches = self._sharp_caches = {}
+        cache = caches.get(g)
+        if cache is not None and cache[0] == n:
+            self._sharp_last = cache[2]
+            return cache[1]
+        if n == 0:
+            self._sharp_last = 1.0
+            return torch.ones(0, device="cuda")
+        S = getattr(self, "_sharp_S", None)
+        if S is None:
+            S = self._sharp_S = {}
+        for kf in self.keyframes:
+            if kf.index not in S and not kf.is_test:
+                S[kf.index] = self._laplacian_var(kf)
+        train = [kf.index for kf in self.keyframes if not kf.is_test]
+        vals = np.array([S[i] for i in train], dtype=np.float64)
+        w = torch.ones(n)
+        Wn, wmin = self.args.sharp_window, self.args.sharp_wmin
+        ws = []
+        for j, i in enumerate(train):
+            if i >= n:
+                continue
+            med = float(np.median(vals[max(0, j - Wn):j + Wn + 1]))
+            r = vals[j] / max(med, 1e-12)
+            wk = float(np.clip(r ** g, wmin, 1.0))
+            w[i] = wk
+            ws.append(wk)
+        w = w.to("cuda")
+        last = self.keyframes[-1]
+        self._sharp_last = 1.0 if (last.is_test or not ws) else ws[-1]   # newest keyframe = last training entry
+        caches[g] = (n, w, self._sharp_last)
+        if ws:
+            self.sharp_stats = {"mean_w": float(np.mean(ws)), "frac_down": float(np.mean(np.array(ws) < 0.99)),
+                                "frac_at_min": float(np.mean(np.array(ws) <= wmin + 1e-6))}
+        return w
+
+    def _depth_prior_lambda(self, finetuning=False):
+        w, end = self.args.depth_prior_weight, self.args.depth_prior_decay
+        if end == 1.0:
+            return w
+        if finetuning:
+            return w * end
+        prog = min(1.0, getattr(self, "capture_progress", 0.0))
+        return w * (1.0 + (end - 1.0) * prog)
+
+    def _depth_prior_loss(self, keyframe_id, keyframe, mask=None):
+        """Confidence-weighted L1 between the rendered inverse depth and the keyframe's monocular inverse depth.
+
+        Only RGB-derived depth is used (Depth Anything, aligned to landmarks at spawn time). The residual is divided
+        by the mean rendered inverse depth so the term does not depend on the scene scale.
+        """
+        D = self.render_invdepth_grad(keyframe_id)
+        if D is None:
+            return None
+        H, W = D.shape[-2:]
+        M = keyframe.mono_idepth.to("cuda", non_blocking=True).float()
+        C = keyframe.mono_depth_conf.to("cuda", non_blocking=True).float()
+        if M.shape[-2:] != (H, W):
+            M = F.interpolate(M.view(1, 1, *M.shape[-2:]), (H, W), mode="bilinear", align_corners=True)[0]
+            C = F.interpolate(C.view(1, 1, *C.shape[-2:]), (H, W), mode="bilinear", align_corners=True)[0]
+        w = C * (C > self.args.depth_prior_min_conf) * (D.detach() > 1e-6) * (M > 0)
+        if mask is not None and mask.numel() == H * W:
+            w = w * mask.reshape(1, H, W)
+        sw = w.sum()
+        if sw < 100:
+            return None
+        Dd = D.detach()
+        if self.args.depth_prior_mode == "ssi":
+            # weighted least squares a*M + b ~ D (detached), closed form
+            mm, md = (w * M).sum() / sw, (w * Dd).sum() / sw
+            var = (w * (M - mm) ** 2).sum() / sw
+            if var < 1e-12:
+                return None
+            a = (w * (M - mm) * (Dd - md)).sum() / sw / var
+            if a <= 0:
+                return None
+            T = a * M + (md - a * mm)
+        else:
+            T = M
+        scale = ((w * Dd).sum() / sw).clamp_min(1e-6)
+        return (w * (D - T).abs()).sum() / sw / scale
 
     def optimization_loop(self, n_iters: int):
         """
@@ -272,10 +419,13 @@ class GaussianTrainerMixin:
         img = F.interpolate(
             img[None], (self.height, self.width), mode="bilinear", align_corners=True
         )[0]
-        init_proba = get_lapla_norm(img, self.disc_kernel) # eq. 1
+        mode = getattr(self.args, "spawn_mode", "clip")
+        g = get_lapla_norm(img, self.disc_kernel, clip=False)   # unclipped LoG norm of the input
+        init_proba = g.clamp(max=1)                              # eq. 1 (original clip)
 
         if keyframe.mask is not None:
             init_proba *= keyframe.mask[0]
+            g = g * keyframe.mask[0]
 
         ## Compute the penalty based on the rendering from the new keyframe's point of view
         penalty = 0
@@ -291,10 +441,84 @@ class GaussianTrainerMixin:
             penalty = get_lapla_norm(render, self.disc_kernel)
 
         ## Define which pixels should become Gaussians
-        init_proba *= self.init_proba_scaler
-        init_proba.clamp_min_(1 / (0.5 * self.max_scale_screen_size)**2)
-        penalty *= self.init_proba_scaler
-        sample_mask = torch.rand_like(init_proba) < init_proba - penalty # eq. 3
+        s = self.init_proba_scaler
+        if mode == "clip":
+            # Original rule, unchanged
+            init_proba *= s
+            init_proba.clamp_min_(1 / (0.5 * self.max_scale_screen_size)**2)
+            penalty *= s
+            sample_mask = torch.rand_like(init_proba) < init_proba - penalty # eq. 3
+            thresh = init_proba - penalty
+        else:
+            g_r = (get_lapla_norm(render, self.disc_kernel, clip=False)
+                   if torch.is_tensor(penalty) else torch.zeros_like(g))
+            T = self.args.spawn_T
+            # Smooth min(x, 1), shifted so that P(0) = 0 (used by softmin and the stretch modes)
+            c = torch.log1p(torch.exp(torch.tensor(-1.0 / T, device=g.device)))
+            sm = lambda x: (-T * (torch.logaddexp(-x / T, torch.full_like(x, -1.0 / T)) - c)).clamp_min(0)
+            if mode == "sub_clip":
+                # Subtract the raw norms, clip afterwards (rand < x clips at 1 implicitly)
+                thresh = s * (g - g_r)
+            elif mode in ("stretch", "stretch_eq"):
+                # Dynamic range stretch: map a high percentile of the input LoG norm to --spawn_target,
+                # using a running reference across keyframes, then apply the smooth limit at 1.
+                # Input and render use the same reference, so their difference stays comparable.
+                a_ = self.args
+                q_t = torch.quantile(g.flatten()[::max(1, g.numel() // 1_000_000)].float(), a_.spawn_q)
+                q_prev = getattr(self, "_spawn_qref", None)
+                q = q_t if q_prev is None else (1 - a_.spawn_ema) * q_prev + a_.spawn_ema * q_t
+                q = q.clamp_min(a_.spawn_q_min)
+                self._spawn_qref = q
+                k = a_.spawn_target / q
+                init_proba = sm(k * g)
+                thresh = s * (init_proba - sm(k * g_r))
+                if mode == "stretch_eq":
+                    # Same expected number of new Gaussians as the original rule on this frame
+                    orig = ((s * g.clamp(max=1)).clamp_min(1 / (0.5 * self.max_scale_screen_size) ** 2) - s * g_r.clamp(max=1)).clamp(0, 1).sum()
+                    for _ in range(4):
+                        e = thresh.clamp(0, 1).sum()
+                        if e <= 0:
+                            break
+                        thresh = thresh * (orig / e)
+                self._spawn_last_k = float(k)
+            elif mode == "softmin":
+                init_proba = sm(g)
+                thresh = s * (init_proba - sm(g_r))
+            elif mode == "softmax":
+                # Budgeted softmax over the deficit; K = expected count of the original rule by default
+                d = (g - g_r).clamp_min(0)
+                orig = ((s * g.clamp(max=1)).clamp_min(1 / (0.5 * self.max_scale_screen_size) ** 2) - s * g_r.clamp(max=1)).clamp(0, 1)
+                K = self.args.spawn_budget if self.args.spawn_budget > 0 else orig.sum()
+                valid = d > 0
+                w = torch.zeros_like(d)
+                if valid.any():
+                    w[valid] = torch.softmax(d[valid] / T, dim=0)
+                thresh = K * w
+            init_proba = init_proba * s
+            init_proba.clamp_min_(1 / (0.5 * self.max_scale_screen_size)**2)
+            sample_mask = torch.rand_like(init_proba) < thresh
+
+        # E1 diagnostics: how often the clip at 1 is active, and how many Gaussians are spawned
+        with torch.no_grad():
+            g_r_raw = (get_lapla_norm(render, self.disc_kernel, clip=False)
+                       if torch.is_tensor(penalty) else torch.zeros_like(g))
+            st = getattr(self, "_spawn_stats", None)
+            if st is None:
+                st = self._spawn_stats = []
+            st.append({
+                "kf": len(self.keyframes),
+                "frac_input_sat": (g >= 1).float().mean().item(),
+                "frac_render_sat": (g_r_raw >= 1).float().mean().item(),
+                "frac_both_sat": ((g >= 1) & (g_r_raw >= 1)).float().mean().item(),
+                "frac_both_sat_deficit": ((g >= 1) & (g_r_raw >= 1) & (g - g_r_raw > 0.1)).float().mean().item(),
+                "frac_prob_sat": (thresh >= 1).float().mean().item(),      # spawn probability clipped at 1
+                "frac_scale_floor": (g >= 0.5).float().mean().item(),  # size 1/sqrt(s*P_L) at the 1 px minimum when s=2
+                "g_p99": torch.quantile(g.flatten()[::max(1, g.numel() // 1_000_000)].float(), 0.99).item(),
+                "g_max": g.max().item(),
+                "stretch_k": getattr(self, "_spawn_last_k", 1.0),
+                "expected": thresh.clamp(0, 1).sum().item(),
+                "sampled": int(sample_mask.sum().item()),
+            })
 
         return init_proba, rendered_depth, sample_mask, img, main_gaussians_map
 
@@ -523,6 +747,10 @@ class GaussianTrainerMixin:
                 scale_tolerance=self.args.depth_grid_scale_tolerance)
         else:
             mono_depth_conf = torch.zeros_like(mono_depth_conf)
+        if self.args.depth_prior_weight > 0:
+            # Keep the (RGB-only) prior for the depth loss; half precision at the estimator's resolution.
+            keyframe.mono_idepth = mono_idepth.detach().half().to(keyframe.device)
+            keyframe.mono_depth_conf = mono_depth_conf.detach().half().to(keyframe.device)
 
         sampled_uv, depth, accurate_mask, sample_mask = self._estimate_gaussian_depths(
             keyframe, keyframe_id, sample_mask, mono_idepth, mono_depth_conf)

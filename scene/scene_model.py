@@ -504,6 +504,36 @@ class SceneModel(RenderingMixin, GaussianTrainerMixin, LoopClosureMixin, Evaluat
                 metrics["FPS"] = n_frames / reconstruction_time
         metrics.update(self.evaluate(True, True, True, os.path.join(path, "test_images")))
 
+        # Geometry vs sensor depth on the test views (evaluation only; TUM depth/ is never used in training)
+        if getattr(self.args, "depth_eval", False) and path != "":
+            from scene.depth_eval import depth_eval_in_run
+            os.makedirs(path, exist_ok=True)
+            try:
+                metrics["depth_eval"] = depth_eval_in_run(self, path)
+            except Exception as e:
+                import traceback
+                traceback.print_exc()
+                print(f"[DEPTH] failed: {e}")
+
+        # Diagnostic: pose vs geometry on the test views, on the in-memory model
+        if getattr(self.args, "diag_testviews", False) and path != "":
+            from scene.diag_tools import diag_in_run
+            os.makedirs(path, exist_ok=True)
+            try:
+                metrics["diag"] = diag_in_run(self, path, steps=getattr(self.args, "diag_steps", 200))
+            except Exception as e:
+                import traceback
+                traceback.print_exc()
+                print(f"[DIAG] failed: {e}")
+
+        # E2: paired evaluation -- the same model again with the stale CPU nodes corrected
+        shadow = getattr(self.hierarchy, "lc_shadow", None)
+        if shadow is not None and path != "":
+            from scene.lc_correction import paired_eval
+            os.makedirs(path, exist_ok=True)
+            paired_eval(self, shadow, path, metrics)
+            self.hierarchy.lc_shadow = None
+
         if path == "":
             print("No path provided, skipping save")
             return metrics

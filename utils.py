@@ -126,7 +126,7 @@ def batch_write_imgs(imgs, paths):
         ) for img, path in zip(imgs, paths)
     )
 
-def get_lapla_norm(img, kernel):
+def get_lapla_norm(img, kernel, clip=True):
     laplacian_kernel = (
         torch.tensor(
             [[0, 1, 0], [1, -4, 1], [0, 1, 0]], device="cuda", dtype=torch.float32
@@ -141,7 +141,8 @@ def get_lapla_norm(img, kernel):
     laplacian_norm[..., :, -1] = 0
     laplacian_norm[..., 0, :] = 0
     laplacian_norm[..., -1, :] = 0
-    return F.conv2d(laplacian_norm, kernel, padding="same")[0, 0].clamp(0, 1)
+    out = F.conv2d(laplacian_norm, kernel, padding="same")[0, 0]
+    return out.clamp(0, 1) if clip else out.clamp_min(0)
 
 def get_time():
     # torch.cuda.synchronize()

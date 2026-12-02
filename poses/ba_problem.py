@@ -19,6 +19,7 @@ from collections import Counter
 import cupy
 
 from poses.mini_ba import MiniBA
+from poses.sim3 import sim3_geodesic, umeyama
 from scene.keyframe import Keyframe
 from utils import mtx2sixD, sixD2mtx, free_cuda_memory
 
@@ -286,6 +287,9 @@ class BAProblem:
         self.max_obs = max_obs
         self.min_loop_size = args.min_loop_size
         self.min_matches_edge = args.min_matches_edge
+        # E2 step 4 ablations: how the loop correction is estimated and spread
+        self.lc_interp = getattr(args, "lc_interp", "linear")      # linear (i3dgs) | geodesic
+        self.lc_sim3 = getattr(args, "lc_sim3", "perkf")            # perkf (i3dgs) | umeyama
         self.ba_min_pts_per_keyframe = args.ba_min_pts_per_keyframe
         self.global_ba_pts_per_keyframe = args.global_ba_pts_per_keyframe
         self.huber_delta_ratio = getattr(args, "huber_delta_ratio", 0.0)
@@ -917,6 +921,25 @@ class BAProblem:
             all_dR.append(delta_R)
             all_dt.append(delta_t)
 
+        # E2 step 4a: one closed-form Sim(3) fitted to the landmarks seen only by the new side,
+        # before vs after the welding bundle adjustment, instead of one estimate per keyframe
+        if self.lc_sim3 == "umeyama" and len(all_xyz) > 0:
+            new_ids_t = torch.tensor(opt_keyframes_new_ids, device=all_kf_ids_dense.device, dtype=all_kf_ids_dense.dtype)
+            obs_new = torch.isin(all_kf_ids_dense, new_ids_t)
+            only_new = (obs_new | (all_kf_ids_dense < 0)).all(-1) & obs_new.any(-1)
+            sel = only_new if only_new.sum() >= 20 else obs_new.any(-1)
+            if sel.sum() >= 20:
+                s_u, R_u, t_u, res = umeyama(all_xyz_init[sel], all_xyz[sel])
+                print(f"\n[LC-SIM3] umeyama on {int(sel.sum())} landmarks: scale {float(s_u):.4f} "
+                      f"(per-keyframe median {float(torch.stack(all_scales).median()):.4f}), "
+                      f"residual median {res:.4f}", flush=True)
+                n = len(all_scales)
+                all_scales = [s_u.to(all_xyz.device)] * n
+                all_dR = [R_u.to(all_xyz.device)] * n
+                all_dt = [t_u.to(all_xyz.device)] * n
+            else:
+                print("\n[LC-SIM3] too few landmarks for umeyama, keeping per-keyframe estimates", flush=True)
+
         # Stack into tensors
         gaussian_relocation_parameters = {
             'kf_id_tensor': torch.tensor(opt_keyframes_new_ids, device="cuda", dtype=torch.int),
@@ -978,6 +1001,19 @@ class BAProblem:
 
             # Interpolate Translation (Linear global shift)
             all_dt = delta_t[None] * w_tensor[:, None]
+
+            # E2 step 4b: geodesic interpolation T(w) = exp(w log T) in sim(3). Always computed, to log
+            # how far it is from the linear scheme on the propagated keyframe centres.
+            g_s, g_R, g_t = sim3_geodesic(scale, delta_R, delta_t, w_tensor)
+            c_lin = all_scales[:, None] * torch.bmm(all_dR, all_k_t).squeeze(-1) + all_dt
+            c_geo = g_s[:, None] * torch.bmm(g_R, all_k_t).squeeze(-1) + g_t
+            d_c = (c_lin - c_geo).norm(dim=-1)
+            d_r = torch.rad2deg(torch.acos(((torch.bmm(all_dR, g_R.transpose(1, 2)).diagonal(dim1=1, dim2=2).sum(-1) - 1) / 2).clamp(-1, 1)))
+            print(f"\n[LC-INTERP] {len(all_kf_ids)} propagated keyframes, linear vs geodesic: centre diff median "
+                  f"{float(d_c.median()):.5f} max {float(d_c.max()):.5f}, rotation diff max {float(d_r.max()):.4f} deg; "
+                  f"using {self.lc_interp}", flush=True)
+            if self.lc_interp == "geodesic":
+                all_scales, all_dR, all_dt = g_s, g_R, g_t
 
             # Apply Update: p_new = s * dR * p_old + dt
             corrected_R = torch.bmm(all_dR, all_k_R)
@@ -1064,6 +1100,10 @@ class BAProblem:
         gaussian_relocation_parameters = self._propagate_pose_updates(
             all_keyframes, opt_keyframes_old_ids, opt_keyframes_new_ids, opt_kf_ids,
             gaussian_relocation_parameters, all_scales, all_dR, all_dt)
+
+        # E2: the two sides of the welding window (used for duplicate detection / fusion)
+        gaussian_relocation_parameters["old_kf_ids"] = list(opt_keyframes_old_ids)
+        gaussian_relocation_parameters["new_kf_ids"] = list(opt_keyframes_new_ids)
 
         ## Validate the loop edges and add them to the pose graph
         for index in opt_kf_ids:

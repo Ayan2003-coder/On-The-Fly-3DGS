@@ -1,0 +1,17 @@
+rm results/E3_baseline/MipNeRF360/bonsai/perm8_4/atlas_run1
+rm results/E3_baseline/MipNeRF360/counter/perm8_1/atlas_run1
+rm results/E3_baseline/MipNeRF360/counter/nobridge/atlas_run1
+rm results/E3_baseline/MipNeRF360/counter/perm8_4/atlas_run1
+rm results/E3_baseline/TUM/rgbd_dataset_freiburg1_room/perm8_1/atlas_run1
+rm results/E3_baseline/TUM/rgbd_dataset_freiburg1_room/perm8_4/atlas_run1
+rm results/E3_baseline/TUM/rgbd_dataset_freiburg1_room/shuffle1/atlas_run1
+rm results/E3_baseline/TUM/rgbd_dataset_freiburg2_desk/perm8_1/atlas_run1
+rm results/E3_baseline/TUM/rgbd_dataset_freiburg2_desk/perm8_2/atlas_run1
+rm results/E3_baseline/TUM/rgbd_dataset_freiburg2_desk/jump/atlas_run1
+rm results/E3_baseline/TUM/rgbd_dataset_freiburg2_desk/perm8_3/atlas_run1
+rm results/E3_baseline/TUM/rgbd_dataset_freiburg2_large_with_loop/perm8_1/atlas_run1
+rm results/E3_baseline/TUM/rgbd_dataset_freiburg2_large_with_loop/perm8_3/atlas_run1
+rm results/E3_baseline/TUM/rgbd_dataset_freiburg2_large_with_loop/perm8_2/atlas_run1
+rm results/E3_baseline/TUM/rgbd_dataset_freiburg2_large_with_loop/perm8_5/atlas_run1
+rm results/E3_baseline/TUM/rgbd_dataset_freiburg3_long_office_household/perm8_1/atlas_run1
+rm results/E3_baseline/TUM/rgbd_dataset_freiburg3_long_office_household/perm8_4/atlas_run1

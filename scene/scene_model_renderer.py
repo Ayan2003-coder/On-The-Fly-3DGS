@@ -19,6 +19,7 @@ import torch.nn.functional as F
 from diff_gaussian_rasterization import (
     GaussianRasterizationSettings,
     GaussianRasterizer,
+    rasterize_gaussians,
 )
 from utils import focal2fov, fov2focal, getProjectionMatrix
 
@@ -107,7 +108,7 @@ class RenderingMixin:
         return xyz, opacity, f_dc, f_rest, log_scaling, rotation
 
     def _render(self, xyz, opacity_raw, f_dc, f_rest, log_scaling, rotation_raw,
-                       screenspace_points, width, height, f, view_matrix, cam_centre, bg):
+                       screenspace_points, width, height, f, view_matrix, cam_centre, bg, colors_precomp=None):
         """Render via the diff-gaussian-rasterization backend.
 
         Applies activations (sigmoid/exp/normalize) so autograd accumulates gradients
@@ -148,11 +149,41 @@ class RenderingMixin:
             prefiltered=False,
             debug=False,
         )
+        if colors_precomp is not None:
+            # Per-Gaussian precomputed colours instead of SH (used for the differentiable inverse-depth pass:
+            # the rasteriser's own invdepth output has no backward).
+            empty = torch.empty(0, device=xyz.device)
+            return rasterize_gaussians(xyz, screenspace_points, empty, empty, colors_precomp, opacity,
+                                       scales, rotations, empty, view_matrix, raster_settings)
         rasterizer = GaussianRasterizer(raster_settings)
         color, invdepth, mainGaussID, radii = rasterizer(
             xyz, screenspace_points, opacity, f_dc, f_rest, scales, rotations, view_matrix,
         )
         return color, invdepth, mainGaussID, radii
+
+    def render_invdepth_grad(self, keyframe_id):
+        """Inverse depth of keyframe ``keyframe_id`` with gradients to the Gaussians (not to the pose).
+
+        Alpha-blends 1/z_i as a precomputed colour on a black background, which is exactly the rasteriser's
+        invdepth output, sum_i T_i alpha_i / z_i, but differentiable w.r.t. positions, opacities, scales and
+        rotations. Returns [1, H, W] or None when there are no Gaussians.
+        """
+        keyframe = self.keyframes[keyframe_id]
+        view_matrix = keyframe.get_Rt().detach().T.contiguous()
+        cam_centre = -(view_matrix[:3, :3] @ view_matrix[3, :3])
+        with self.lock:
+            params = self._prepare_render_params(False, 1)
+            if params is None:
+                return None
+            xyz, opacity, f_dc, f_rest, log_scaling, rotation = params
+            z = xyz @ view_matrix[:3, 2] + view_matrix[3, 2]
+            inv = (1.0 / z.clamp_min(1e-4))[:, None].expand(-1, 3).contiguous()
+            screenspace_points = torch.zeros_like(xyz)
+            color, _, _, _ = self._render(
+                xyz, opacity, f_dc, f_rest, log_scaling, rotation, screenspace_points,
+                self.width, self.height, self.f.item(), view_matrix, cam_centre,
+                torch.zeros(3, device="cuda"), colors_precomp=inv)
+        return color[:1]
 
     def render(
         self,

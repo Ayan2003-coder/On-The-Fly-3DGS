@@ -29,6 +29,35 @@ def get_args():
                         help="Number of frames to skip from the dataset.")
     parser.add_argument('--shuffle', action='store_true',
                         help="Shuffle the input images with a fixed random seed.")
+    parser.add_argument('--shuffle_seed', type=int, default=0,
+                        help="Random seed used by --shuffle (default 0 = original behaviour)")
+    # ---- E3: parallel maps for disconnected captures ----
+    parser.add_argument('--e3_satellites', type=int, default=0,
+                        help="E3: number of pre-warmed satellite map processes (0 = original i3dgs)")
+    parser.add_argument('--e3_sat_gpu', type=str, default="1", help="E3: CUDA device for satellite processes")
+    parser.add_argument('--e3_queue', type=str, default="", help="E3 (internal): run as a satellite reading frame names from this file")
+    parser.add_argument('--e3_min_group', type=int, default=0,
+                        help="E3: connected shelved frames needed to start a satellite (0 = --num_keyframes_miniba_bootstrap)")
+    parser.add_argument('--e3_link_k', type=int, default=5, help="E3: shelved frames checked per new shelved frame (VPR shortlist)")
+    parser.add_argument('--e3_min_matches', type=int, default=100, help="E3: verified matches needed to link two frames")
+    parser.add_argument('--e3_max_satellites', type=int, default=3,
+                        help="E3: at most this many satellite processes on --e3_sat_gpu, the waiting standby included "
+                             "(each takes ~9 GB); further disconnected groups stay on the shelf as in i3dgs")
+    parser.add_argument('--e3_max_overlap_pct', type=float, default=2.0,
+                        help="E3: reject a merge when keyframes posed by both maps end up further apart than this "
+                             "(median, %% of the main map's extent)")
+    parser.add_argument('--e3_keep_standby', action=argparse.BooleanOptionalAction, default=True,
+                        help="E3: launch a new standby satellite whenever one is used")
+    parser.add_argument('--e3_merge_k', type=int, default=5, help="E3 merge: main keyframes matched per satellite keyframe")
+    parser.add_argument('--e3_ransac_iters', type=int, default=2000)
+    parser.add_argument('--e3_ransac_tau', type=float, default=0.05, help="E3 merge: inlier threshold, fraction of map spread")
+    parser.add_argument('--e3_min_inliers', type=int, default=50)
+    parser.add_argument('--segment_k', type=int, default=0,
+                        help="Number of equal segments for --segment_order (default: its length). With a larger value, "
+                             "segments missing from --segment_order are dropped, e.g. --segment_k 3 --segment_order 0,2")
+    parser.add_argument('--segment_order', type=str, default="",
+                        help="Split the sorted sequence into K equal contiguous segments and feed them in this order, "
+                             "e.g. '0,2,1' (A, C, B). Applied after --shuffle if both are given. Test split is unchanged.")
 
     parser.add_argument('--sh_degree', type=int, default=3)
 
@@ -158,6 +187,72 @@ def get_args():
                         help="If the shortest matching path between two keyframes is longer than this, we consider them far apart")
     parser.add_argument('--lc_move_gaussians', action=argparse.BooleanOptionalAction, default=True,
                         help="Move Gaussians after loop closure")
+    # ---- E2: complete map correction after loop closure (course project) ----
+    parser.add_argument('--lc_cpu_fix', type=str, default='off', choices=['off', 'sync', 'async'],
+                        help="Loop-closure correction of hierarchy nodes held in CPU memory. "
+                             "off: original i3dgs, CPU nodes stay stale (only counted); "
+                             "sync: correct them in the main thread at loop closure; "
+                             "async: background thread, plus on-demand correction before a node is reloaded")
+    parser.add_argument('--lc_rotate_sh', action=argparse.BooleanOptionalAction, default=False,
+                        help="Rotate the SH colour coefficients of loop-corrected Gaussians (GPU and CPU)")
+    # Monocular geometry prior (no sensor / GT depth: the target is i3dgs's own Depth-Anything prediction from RGB,
+    # aligned per tile to the triangulated landmarks when the keyframe spawns Gaussians).
+    parser.add_argument('--depth_prior_weight', type=float, default=0.0,
+                        help="Weight of the monocular inverse-depth loss on training keyframes (0 = off)")
+    parser.add_argument('--depth_prior_mode', type=str, default="ssi", choices=["ssi", "aligned"],
+                        help="ssi: per-step weighted least-squares scale/shift of the mono map to the render (robust to "
+                             "later Sim(3) loop corrections); aligned: use the spawn-time landmark-aligned map as is")
+    parser.add_argument('--depth_prior_every', type=int, default=1,
+                        help="Apply the depth loss on every k-th optimisation step (bounds the extra render cost)")
+    parser.add_argument('--depth_prior_min_conf', type=float, default=0.25,
+                        help="Pixels with mono-depth edge confidence below this are ignored")
+    parser.add_argument('--depth_prior_decay', type=float, default=1.0,
+                        help="Weight multiplier reached at the end of capture (linear in capture progress, "
+                             "1 = constant); finetuning uses the end value")
+    # Sharpness-weighted training (blur prior). Off by default (gamma 0 = original i3dgs sampling).
+    parser.add_argument('--sharp_gamma', type=float, default=0.0,
+                        help="Down-weight blurry keyframes in training sampling: w_k = clip((S_k / local median S)^gamma, "
+                             "sharp_wmin, 1), S = variance of the image Laplacian (0 = off)")
+    parser.add_argument('--sharp_window', type=int, default=5,
+                        help="Neighbouring training keyframes on each side used for the local sharpness median")
+    parser.add_argument('--sharp_wmin', type=float, default=0.2,
+                        help="Minimum training weight of a blurry keyframe (keeps every keyframe in training)")
+    parser.add_argument('--sharp_extra_iters', type=int, default=0,
+                        help="After the usual --num_iterations steps per new keyframe, this many EXTRA steps whose "
+                             "keyframe is drawn with weight training_proba * w_k(sharp_extra_gamma), i.e. mostly sharp "
+                             "keyframes (0 = off; the usual steps are unchanged)")
+    parser.add_argument('--sharp_extra_gamma', type=float, default=2.0,
+                        help="Sharpness exponent of the weights used by the extra steps")
+    parser.add_argument('--depth_eval', action=argparse.BooleanOptionalAction, default=False,
+                        help="At save, TUM only: compare test-view rendered depth with the sensor depth in <source>/depth "
+                             "(evaluation only, never used for training); writes depth_eval.json and depth_images/")
+    parser.add_argument('--diag_testviews', action=argparse.BooleanOptionalAction, default=False,
+                        help="At save: per test view, tracked vs colour-refined vs pose-refined vs GT-pose PSNR (diag_testviews.json)")
+    parser.add_argument('--diag_steps', type=int, default=200, help="Adam steps of the test-view pose refinement")
+    parser.add_argument('--lc_paired_eval', action=argparse.BooleanOptionalAction, default=False,
+                        help="With --lc_cpu_fix off: after the normal evaluation, render the test frames again with the "
+                             "still-stale CPU nodes corrected (same model), and write lc_paired.json")
+    parser.add_argument('--lc_interp', type=str, default='linear', choices=['linear', 'geodesic'],
+                        help="E2 step 4b: spread the loop correction along the backbone by linear 6D interpolation "
+                             "(i3dgs) or by the Sim(3) geodesic exp(w log T)")
+    parser.add_argument('--lc_sim3', type=str, default='perkf', choices=['perkf', 'umeyama'],
+                        help="E2 step 4a: per-keyframe correction (i3dgs) or one closed-form Sim(3) fitted to the "
+                             "new side's landmarks before/after the welding bundle adjustment")
+    parser.add_argument('--lc_fuse', action=argparse.BooleanOptionalAction, default=False,
+                        help="E2 step 3: at loop closure, remove the weaker copy of duplicate Gaussians across the loop")
+    parser.add_argument('--lc_fuse_eval', action=argparse.BooleanOptionalAction, default=False,
+                        help="E2 step 3: at the end, evaluate the same model again with duplicates across each loop removed")
+    parser.add_argument('--lc_paired_save_k', type=int, default=4,
+                        help="Paired evaluation: save side-by-side images (GT | stale | corrected | ... | fused) for the "
+                             "k frames that change most per comparison (0 = none)")
+    parser.add_argument('--lc_fuse_kf_margin', type=int, default=5,
+                        help="Keyframes on either side of the welding window that count as that side of the loop")
+    parser.add_argument('--lc_fuse_tau_d', type=float, default=1.0,
+                        help="Duplicate test: Mahalanobis distance under the summed covariances")
+    parser.add_argument('--lc_fuse_tau_c', type=float, default=0.1,
+                        help="Duplicate test: max per-channel difference of base colour (RGB, 0-1)")
+    parser.add_argument('--lc_fix_chunk', type=int, default=65536,
+                        help="Nodes corrected per background step (the hierarchy lock is released between steps)")
 
     ## Rendering
     parser.add_argument('--render_near_plane', type=float, default=0.01,
@@ -183,6 +278,28 @@ def get_args():
                         help="Sampled points with depth exceeding this factor times the rendered depth are discarded as occluded")
     parser.add_argument('--init_proba_scaler', type=float, default=2.0,
                         help="Scale the laplacian-based probability of using a pixel to make a new Gaussian primitive. Set to 0 to only use triangulated points.")
+    # ---- E1: soft spawning (course project) ----
+    parser.add_argument('--spawn_mode', type=str, default='clip',
+                        choices=['clip', 'sub_clip', 'softmin', 'softmax', 'stretch', 'stretch_eq'],
+                        help="How the LoG norms of input (g) and render (g~) become a spawn probability. "
+                             "clip: original, s*(min(g,1)-min(g~,1)); "
+                             "sub_clip: subtract before clipping, s*(g-g~); "
+                             "softmin: smooth minimum with temperature --spawn_T instead of min(.,1); "
+                             "softmax: budgeted softmax over the deficit g-g~, K*softmax((g-g~)/T). "
+                             "Gaussian sizes always use the original s*min(g,1), except softmin which uses its own P_L.")
+    parser.add_argument('--spawn_T', type=float, default=0.1,
+                        help="Temperature for --spawn_mode softmin / softmax")
+    parser.add_argument('--spawn_q', type=float, default=0.99,
+                        help="stretch modes: percentile of the input LoG norm that is mapped to --spawn_target")
+    parser.add_argument('--spawn_target', type=float, default=1.0,
+                        help="stretch modes: value the reference percentile is mapped to (1.0 = strongest edges reach the soft limit)")
+    parser.add_argument('--spawn_q_min', type=float, default=0.05,
+                        help="stretch modes: lower bound on the reference, so blurry or flat frames are not amplified")
+    parser.add_argument('--spawn_ema', type=float, default=0.1,
+                        help="stretch modes: weight of the current frame in the running reference (1 = per-frame only)")
+    parser.add_argument('--spawn_budget', type=float, default=0,
+                        help="softmax only: expected new Gaussians per keyframe (K). "
+                             "0 = match the expected count of the original rule on the same frame")
     parser.add_argument('--init_opacity_accurate', type=float, default=0.1,
                         help="Initial opacity for depth-sampled Gaussians at accurately tracked points")
     parser.add_argument('--init_opacity_inaccurate', type=float, default=0.02,

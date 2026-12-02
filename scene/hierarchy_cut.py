@@ -88,7 +88,9 @@ class HierarchyCutMixin:
 
         # Only create the hierarchy if we have a lot of Gaussians to remove
         if mask.sum() > max(len(self.xyz) * self.hierarchy_merge_ratio, self.hierarchy_merge_min_count):
-            n_merged = self.create_hierarchy_level(cam_centre, mask)
+            # update_lock: the CPU node store may be reallocated here (E2 corrector runs concurrently)
+            with self.update_lock:
+                n_merged = self.create_hierarchy_level(cam_centre, mask)
             if n_merged > 0:
                 self.last_hierarchy_creation_kf_index = keyframe.index
             return n_merged
@@ -202,6 +204,8 @@ class HierarchyCutMixin:
         # Do filtering on CPU to save GPU memory
         if parents_to_add.numel() > 0:
             ids_cpu = parents_to_add.cpu()
+            if getattr(self, "lc_corrector", None) is not None:      # E2: never read a stale node
+                self.lc_corrector.ensure_corrected(ids_cpu)
             parent_xyz = self.gaussian_nodes["xyz"]["val"][ids_cpu]
             parent_scaling = torch.exp(self.gaussian_nodes["scaling"]["val"][ids_cpu])
             cam_centre_cpu = cam_centre.cpu()
@@ -230,6 +234,8 @@ class HierarchyCutMixin:
         new_gaussians = {}
         if nodes_to_add.numel() > 0:
             ids_cpu = nodes_to_add.cpu()
+            if getattr(self, "lc_corrector", None) is not None:      # E2: correct before reload
+                self.lc_corrector.ensure_corrected(ids_cpu)
             for key in self.gaussian_nodes.keys():
                 new_gaussians[key] = self.gaussian_nodes[key]["val"][ids_cpu].to(device, non_blocking=True)
 

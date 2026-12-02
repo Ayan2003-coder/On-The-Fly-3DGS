@@ -74,7 +74,7 @@ class ImageDataset:
             self.infos[name]["next_is_test"] = (args.test_hold > 0) and ((i + 1) % args.test_hold == 0)
 
         if args.shuffle:
-            random.seed(0)
+            random.seed(args.shuffle_seed)
             lists = [self.image_name_list, self.image_paths]
             if self.mask_dir:
                 lists.append(self.mask_paths)
@@ -84,6 +84,33 @@ class ImageDataset:
             self.image_name_list, self.image_paths = unpacked[0], unpacked[1]
             if self.mask_dir:
                 self.mask_paths = unpacked[2]
+
+        for name in self.infos:
+            self.infos[name]["segment"] = 0
+        if args.segment_order:
+            order = [int(x) for x in args.segment_order.split(",")]
+            n = len(self.image_name_list)
+            k = getattr(args, "segment_k", 0) or len(order)
+            assert len(set(order)) == len(order) and all(0 <= o < k for o in order), \
+                f"--segment_order must list distinct segments among 0..{k - 1}"
+            bounds = [round(j * n / k) for j in range(k + 1)]
+            for seg in range(k):
+                for i in range(bounds[seg], bounds[seg + 1]):
+                    self.infos[self.image_name_list[i]]["segment"] = seg
+            dropped = [self.image_name_list[i] for seg in range(k) if seg not in order
+                       for i in range(bounds[seg], bounds[seg + 1])]
+            for name in dropped:                    # E3: segments never captured
+                del self.infos[name]
+            if dropped:
+                print(f"[ORDER] dropped segments {[s for s in range(k) if s not in order]} ({len(dropped)} images)")
+            idx = [i for seg in order for i in range(bounds[seg], bounds[seg + 1])]
+            self.image_name_list = [self.image_name_list[i] for i in idx]
+            self.image_paths = [self.image_paths[i] for i in idx]
+            if self.mask_dir:
+                self.mask_paths = [self.mask_paths[i] for i in idx]
+            names = [f"{self.image_name_list[sum(bounds[o + 1] - bounds[o] for o in order[:j])]}"
+                     f" ({bounds[seg + 1] - bounds[seg]} imgs)" for j, seg in enumerate(order)]
+            print(f"[ORDER] segments fed as {order}, starting at: " + " | ".join(names))
 
         first_image = self._load_image(self.image_paths[0])
         self.width, self.height = first_image.shape[2], first_image.shape[1]
@@ -125,7 +152,31 @@ class ImageDataset:
                 " Not all images have COLMAP poses, pose evaluation will be skipped."
             )
 
-        self.start_preloading()
+        # E3 satellite: frames arrive by name through a queue file
+        self.stream = bool(getattr(args, "e3_queue", ""))
+        self.aborted = False
+        if self.stream:
+            self._queue_path = args.e3_queue
+            self._queue_pos = 0
+            self._name2path = {os.path.basename(p): p for p in self.image_paths}
+            self._name2mask = ({os.path.basename(p): m for p, m in zip(self.image_paths, self.mask_paths)}
+                               if self.mask_dir else {})
+            self.image_paths, self.image_name_list = [], []
+            if self.mask_dir:
+                self.mask_paths = []
+        else:
+            self.start_preloading()
+
+    def _next_queue_line(self):
+        import time as _time
+        while True:
+            with open(self._queue_path) as f:
+                f.seek(self._queue_pos)
+                line = f.readline()
+                if line.endswith("\n"):
+                    self._queue_pos = f.tell()
+                    return line.strip()
+            _time.sleep(0.05)
 
     def __len__(self):
         return len(self.image_paths)
@@ -175,6 +226,21 @@ class ImageDataset:
 
     def getnext(self):
         """Get the next item from the dataset and start preloading the next one."""
+        if self.stream:                     # E3 satellite: None at the end of the queue
+            while True:
+                name = self._next_queue_line()
+                if name == "#END":
+                    return None
+                if name == "#ABORT":
+                    self.aborted = True
+                    return None
+                if name in self._name2path:
+                    break
+            self.image_paths.append(self._name2path[name])
+            self.image_name_list.append(name)
+            if self.mask_dir:
+                self.mask_paths.append(self._name2mask[name])
+            return self[len(self.image_paths) - 1]
         item = self.preload_queue.get().result()
         self.current_index += 1
         self._submit()

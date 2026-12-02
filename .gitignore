@@ -9,4 +9,8 @@ data/
 results/*
 *.hip
 *_hip.*
-hip_*
+hip_*strips/
+*.log
+*.patch
+__pycache__/
+results*/

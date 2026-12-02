@@ -10,6 +10,7 @@
 #
 
 
+import itertools
 import os
 import time
 
@@ -286,6 +287,8 @@ class ReconstructionTask:
 
             start_time = get_time()
             self.scene_model.optimization_loop(self.args.num_iterations)
+            if getattr(self.args, "sharp_extra_iters", 0) > 0:
+                self.scene_model.sharp_extra_loop(self.args.sharp_extra_iters)
             increment_runtime(runtimes["Opt"], start_time)
 
 
@@ -299,6 +302,8 @@ class ReconstructionTask:
     def try_unshelve(self, shelf_dicts, kf_stats, runtimes, f, force_add_test=False):
         cossim_max, max_index = self.get_shelf_best_match(shelf_dicts)
         shelf_dict = shelf_dicts.pop(max_index)
+        if force_add_test and shelf_dict["info"]["is_test"]:
+            shelf_dict["info"]["e3_forced"] = True        # E3: registered only because test frames are forced
         added_shelf_keyframe, reason = self.incremental_recons(
             shelf_dict["image"].cuda(),
             shelf_dict["info"],
@@ -314,6 +319,7 @@ class ReconstructionTask:
             # No need to shelf if the frame has low parallax
             if reason == "no_parallax":
                 kf_stats["no_parallax"] += 1
+                self._e3_mark(shelf_dict["info"], "redundant")
                 return None
             # Shelf if pose estimation failure
             else:
@@ -447,6 +453,107 @@ class ReconstructionTask:
         selected_desc_kpts = [d["kpts"] for d in selected_dicts]
         return selected_dicts, selected_desc_kpts
     
+    # ---- E3: registration timeline (when does each frame / segment give feedback?) ----------
+    def _e3_state(self):
+        if not hasattr(self, "_e3"):
+            self._e3 = {"arrival": {}, "status": {}, "reg": {}, "n_kf": 0, "t0": get_time()}
+        return self._e3
+
+    def _e3_arrival(self, info, frameID):
+        e = self._e3_state()
+        e["arrival"][info["name"]] = {"frame": frameID, "t": get_time() - e["t0"], "t_abs": time.time(),
+                                      "segment": info.get("segment", 0), "is_test": bool(info["is_test"])}
+
+    def _e3_mark(self, info, status):
+        e = self._e3_state()
+        if info["name"] not in e["reg"]:
+            e["status"][info["name"]] = status
+
+    def _e3_collect(self, frameID):
+        """Record keyframes added since the last call, attributed to the frame just processed."""
+        e = self._e3_state()
+        kfs = self.scene_model.keyframes if self.scene_model is not None else []
+        if len(kfs) > e["n_kf"]:
+            t = get_time() - e["t0"]
+            t_abs = time.time()
+            for kf in kfs[e["n_kf"]:]:
+                e["reg"][kf.info["name"]] = {"frame": max(frameID, 0), "t": t, "t_abs": t_abs,
+                                             "forced": bool(kf.info.get("e3_forced", False))}
+            e["n_kf"] = len(kfs)
+
+    def _is_last(self, frameID):
+        return (not getattr(self.dataset, "stream", False)) and frameID == len(self.dataset) - 1
+
+    def _e3_export(self, out=None):
+        """E3: keyframes (poses, keypoints, descriptors, 3D points, VPR) for the merge (satellites and main)."""
+        sm = self.scene_model
+        aligned = sm.vpr_features is not None and sm.vpr_features.shape[0] == len(sm.keyframes)
+        names, Rts, kp, ft, p3, hs, vp, offs = [], [], [], [], [], [], [], [0]
+        for i, kf in enumerate(sm.keyframes):
+            d = kf.desc_kpts
+            if d is None:
+                continue
+            d.to("cuda")
+            names.append(kf.info["name"])
+            Rts.append(kf.get_Rt().detach().cpu().numpy())
+            kp.append(d.kpts.float().cpu().numpy())
+            ft.append(d.feats.half().cpu().numpy())
+            p3.append(d.get_pts3d().float().cpu().numpy())
+            hs.append(d.get_has_pt3d().bool().cpu().numpy())
+            vp.append(sm.vpr_features[i].float().cpu().numpy() if aligned else np.zeros((1, 1), np.float32))
+            offs.append(offs[-1] + len(kp[-1]))
+        if not names:
+            return
+        np.savez(out or os.path.join(self.model_path, "e3_export.npz"), names=np.array(names), Rt=np.stack(Rts),
+                 offsets=np.array(offs), kpts=np.concatenate(kp), feats=np.concatenate(ft),
+                 pts3d=np.concatenate(p3), has=np.concatenate(hs), vpr=np.stack(vp))
+
+    def _e3_report(self):
+        import json
+        import statistics as st
+        e = self._e3_state()
+        rows = []
+        for name, a in e["arrival"].items():
+            r = e["reg"].get(name)
+            status = ("forced" if r["forced"] else "keyframe") if r else e["status"].get(name, "unregistered")
+            if status == "shelved":
+                status = "unregistered"                 # still on the shelf at the end
+            rows.append({"name": name, **a, "status": status,
+                         "reg_frame": r["frame"] if r else None, "reg_t": r["t"] if r else None,
+                         "reg_t_abs": r["t_abs"] if r else None,
+                         "delay_frames": (r["frame"] - a["frame"]) if r else None,
+                         "delay_s": (r["t"] - a["t"]) if r else None})
+        segs = {}
+        for seg in sorted({r["segment"] for r in rows}):
+            sr = [r for r in rows if r["segment"] == seg]
+            first = min(sr, key=lambda r: r["frame"])
+            kf = [r for r in sr if r["status"] in ("keyframe", "forced")]
+            ok = [r for r in sr if r["status"] in ("keyframe", "redundant")]
+            first_kf = min(kf, key=lambda r: r["reg_t"]) if kf else None
+            segs[chr(65 + seg)] = {
+                "frames": len(sr), "keyframes": sum(r["status"] == "keyframe" for r in sr),
+                "redundant": sum(r["status"] == "redundant" for r in sr),
+                "forced": sum(r["status"] == "forced" for r in sr),
+                "unregistered": sum(r["status"] == "unregistered" for r in sr),
+                "registered_fraction": len(ok) / len(sr),
+                "first_frame_arrival_order": first["frame"],
+                "first_feedback_s": (first_kf["reg_t"] - first["t"]) if first_kf else None,
+                "first_feedback_frames": (first_kf["reg_frame"] - first["frame"]) if first_kf else None,
+                "kf_delay_frames_median": st.median([r["delay_frames"] for r in kf]) if kf else None,
+                "kf_registered_late_fraction": (sum(r["delay_frames"] > 30 for r in kf) / len(kf)) if kf else None,
+                "test_frames": sum(r["is_test"] for r in sr),
+                "test_registered": sum(r["is_test"] and r["status"] == "keyframe" for r in sr),
+            }
+        with open(os.path.join(self.model_path, "registration.json"), "w") as f:
+            json.dump({"segments": segs, "frames": rows}, f, indent=1)
+        for k, s in segs.items():
+            fb = "never" if s["first_feedback_s"] is None else \
+                f"{s['first_feedback_s']:.1f}s / {s['first_feedback_frames']} frames after its first frame"
+            print(f"[E3] segment {k}: {s['frames']} frames (fed from position {s['first_frame_arrival_order']}), "
+                  f"registered {100 * s['registered_fraction']:.1f}% (keyframes {s['keyframes']}, redundant {s['redundant']}, "
+                  f"forced {s['forced']}, unregistered {s['unregistered']}), first feedback {fb}, "
+                  f"keyframes registered >30 frames late {100 * (s['kf_registered_late_fraction'] or 0):.0f}%", flush=True)
+
     def _init_reconstruction_state(self):
         if (
             self.scene_model is None
@@ -503,7 +610,7 @@ class ReconstructionTask:
             bootstrap_keyframe_dicts.append(
                 {"image": image.cpu(), "info": info, "vpr_feature": vpr_feature, "kpts": desc_kpts}
             )
-        is_last_frame = frameID == len(self.dataset) - 1
+        is_last_frame = self._is_last(frameID)
         if len(bootstrap_keyframe_dicts) >= self.args.num_keyframes_miniba_bootstrap or is_last_frame:
             if ordered_bootstrap:
                 selected_desc_kpts = [d["kpts"] for d in bootstrap_keyframe_dicts]
@@ -562,7 +669,7 @@ class ReconstructionTask:
                     d["reason"] = "bootstrap_shelf"
                 shelf_dicts += remaining_dicts
         self.update_pbar(pbar, metrics, runtimes, shelf_dicts, kf_stats, frameID)
-        if frameID != len(self.dataset) - 1:
+        if not self._is_last(frameID):
             return True
         return False
 
@@ -659,21 +766,30 @@ class ReconstructionTask:
                 # No need to shelf if the frame has low parallax
                 if reason == "no_parallax":
                     kf_stats["no_parallax"] += 1
+                    self._e3_mark(info, "redundant")
                 # Shelf if pose estimation failure
                 else:
+                    self._e3_mark(info, "shelved")
                     shelf_dicts.append(
                         {"image": image.cpu(), "info": info, "kpts": desc_kpts, "vpr_feature": vpr_feature,
                         "reason": reason})
+                    if self._atlas is not None:
+                        self._atlas.on_shelved(shelf_dicts[-1])
             else:
                 self._recon_last_max_valid_cossim = max_cossim
         elif not enough_matches:
             # If couldn't match, store in shelf for potential later use
+            self._e3_mark(info, "shelved")
             shelf_dicts.append(
                 {"image": image.cpu(), "info": info, "kpts": desc_kpts, "vpr_feature": vpr_feature, "reason": "no_matches"})
+            if self._atlas is not None:
+                self._atlas.on_shelved(shelf_dicts[-1])
+        else:
+            self._e3_mark(info, "redundant")             # localised against the map, not needed as a keyframe
 
         ## After the incremental reconstruction, try to use all the remaining shelved
         ## frames at the end of the sequence
-        if frameID == len(self.dataset) - 1:
+        if self._is_last(frameID):
             self._flush_end_of_sequence_shelf(pbar, frameID)
 
         ## Display optimization progress and metrics
@@ -719,6 +835,7 @@ class ReconstructionTask:
             )
             + f", Gaussians: {self.scene_model.n_active_gaussians}"
         )
+        self._write_run_summary(metrics, reconstruction_time)
 
         registered_test = sum(kf.info["is_test"] for kf in self.scene_model.keyframes)
         remaining_test = [sd for sd in self._recon_shelf_dicts if sd["info"]["is_test"]]
@@ -737,6 +854,52 @@ class ReconstructionTask:
             unaccounted = total_test - registered_test - len(remaining_test)
             if unaccounted != 0:
                 print(f"Warning: {unaccounted} test frames are unaccounted for (dropped without being shelved).")
+
+    def _write_run_summary(self, metrics, reconstruction_time):
+        """E1: everything needed to compare spawning modes, in one file per run."""
+        import json
+        sm = self.scene_model
+        stats = getattr(sm, "_spawn_stats", [])
+        later = [s for s in stats[1:]]  # first keyframe has no render to compare against
+        mean = lambda k: (sum(s[k] for s in later) / len(later)) if later else float("nan")
+        summary = {
+            "scene": self.args.source_path,
+            "spawn_mode": self.args.spawn_mode,
+            "spawn_T": self.args.spawn_T,
+            "spawn_budget": self.args.spawn_budget,
+            "spawn_q": self.args.spawn_q, "spawn_target": self.args.spawn_target,
+            "spawn_q_min": self.args.spawn_q_min, "spawn_ema": self.args.spawn_ema,
+            "metrics": {k: (float(v) if isinstance(v, (int, float)) else v) for k, v in metrics.items()},
+            "n_active_gaussians": int(sm.n_active_gaussians),
+            "max_n_active_gaussians": int(getattr(sm, "max_n_active_gaussians", 0)),
+            "time": reconstruction_time,
+            "spawn": {
+                "total_sampled": sum(s["sampled"] for s in stats),
+                "mean_frac_input_saturated": mean("frac_input_sat"),
+                "mean_frac_render_saturated": mean("frac_render_sat"),
+                "mean_frac_both_saturated": mean("frac_both_sat"),
+                "mean_frac_both_saturated_with_deficit": mean("frac_both_sat_deficit"),
+                "mean_frac_prob_saturated": mean("frac_prob_sat"),
+                "mean_frac_scale_floor": mean("frac_scale_floor"),
+                "mean_g_p99": mean("g_p99"),
+                "max_g": max((s["g_max"] for s in stats), default=float("nan")),
+                "mean_stretch_k": mean("stretch_k"),
+                "per_keyframe": stats,
+            },
+            "frames": getattr(sm, "_eval_frame_rows", []),
+            "sharp": getattr(sm, "sharp_stats", None),
+        }
+        with open(os.path.join(self.model_path, "run_summary.json"), "w") as f:
+            json.dump(summary, f, indent=1)
+        sp = summary["spawn"]
+        print(f"[E1] mode={self.args.spawn_mode} spawned={sp['total_sampled']} "
+              f"input>=1: {100*sp['mean_frac_input_saturated']:.3f}% of pixels, "
+              f"both>=1: {100*sp['mean_frac_both_saturated']:.3f}%, "
+              f"both>=1 with deficit>0.1: {100*sp['mean_frac_both_saturated_with_deficit']:.3f}%, "
+              f"spawn prob clipped at 1: {100*sp['mean_frac_prob_saturated']:.3f}%, "
+              f"size at 1px floor: {100*sp['mean_frac_scale_floor']:.3f}%, "
+              f"LoG p99 {sp['mean_g_p99']:.3f}, max {sp['max_g']:.3f}, "
+              f"stretch factor {sp['mean_stretch_k']:.2f}")
 
     def _run_finetuning(self, reconstruction_time):
         if len(self.args.save_at_finetune_epoch) > 0:
@@ -770,15 +933,33 @@ class ReconstructionTask:
     def run_reconstruction(self):
         self._init_reconstruction_state()
 
+        ## E3: pre-warmed satellite maps for disconnected parts (main run only)
+        self._atlas = None
+        if self.args.e3_satellites > 0 and not self.args.e3_queue:
+            from scene.e3_atlas import Atlas
+            self._atlas = Atlas(self)
+        stream = getattr(self.dataset, "stream", False)
+
         ## Scene reconstruction
         print(f"Starting reconstruction for {self.args.source_path}")
-        pbar = tqdm(range(0, len(self.dataset)))
+        pbar = tqdm(itertools.count() if stream else range(0, len(self.dataset)))
         reconstruction_start_time = get_time()
+        last_frameID = -1
         for frameID in pbar:
             start_time = get_time()
 
+            self._e3_collect(frameID - 1)
             ## Load, extract features and keypoints, and match
-            image, info = self.dataset.getnext()
+            item = self.dataset.getnext()
+            if item is None:                    # E3 satellite: end of its queue
+                break
+            if stream and frameID == 0:
+                reconstruction_start_time = get_time()          # do not count the standby wait
+            image, info = item
+            last_frameID = frameID
+            if not stream and self.scene_model is not None:
+                self.scene_model.capture_progress = frameID / max(1, len(self.dataset) - 1)
+            self._e3_arrival(info, frameID)
             desc_kpts = self.detector(image)
             # Invalidate keypoints that fall in masked-out regions (zeroed descriptors
             # never match).
@@ -794,9 +975,10 @@ class ReconstructionTask:
             if (
                 self._recon_bootstrap_keyframe_dicts is None
                 and len(self.scene_model.keyframes) > 0
-                and frameID != len(self.dataset) - 1
+                and not self._is_last(frameID)
                 and self._is_stationary_redundant(desc_kpts, info)
             ):
+                self._e3_mark(info, "redundant")
                 increment_runtime(self._recon_runtimes["Load"], start_time)
                 self.update_pbar(
                     pbar,
@@ -823,8 +1005,26 @@ class ReconstructionTask:
             if desc_kpts.full_feats is not None:
                 self._process_incremental_frame(image, info, desc_kpts, vpr_feature, frameID, pbar)
 
+        if stream:
+            if self.dataset.aborted or len(self.scene_model.keyframes) == 0:
+                print("[E3] satellite: no map to save (standby not used, or bootstrap did not succeed)", flush=True)
+                return
+            if self._recon_bootstrap_keyframe_dicts is None:
+                self._flush_end_of_sequence_shelf(pbar, last_frameID)   # satellites learn their last frame late
+        self._e3_collect(max(last_frameID, len(self.dataset) - 1))
         reconstruction_time = get_time() - reconstruction_start_time
         self._finalize_reconstruction(reconstruction_time)
+        self._e3_report()
+        if stream:
+            self._e3_export()
+        if self._atlas is not None:
+            try:
+                self._atlas.finish()
+            except Exception as e:                              # E3 must never cost the main run its results
+                import traceback
+                traceback.print_exc()
+                print(f"[E3-MERGE] finish failed: {type(e).__name__}: {e}", flush=True)
+                self._atlas.abort(f"{type(e).__name__}: {e}")
         self._run_finetuning(reconstruction_time)
     
 if __name__ == "__main__":

@@ -22,6 +22,7 @@ from fused_ssim import fused_ssim
 from utils import (
     psnr,
     rotation_distance,
+    get_lapla_norm,
     align_poses,
     batch_write_imgs,
 )
@@ -84,6 +85,8 @@ class EvaluationMixin:
             metrics["LPIPS"] = 0
         n_test_frames = 0
         start_index = 0
+        metrics["PSNR_edge"] = 0
+        frame_rows = []
         imgs = []
         imgs_paths = []
         for keyframe in self.keyframes[start_index:]:
@@ -99,12 +102,23 @@ class EvaluationMixin:
                 mask = mask.expand_as(image)
                 image = image * mask
                 gt_image = gt_image * mask
-                metrics["PSNR"] += psnr(image[mask], gt_image[mask])
-                metrics["SSIM"] += fused_ssim(
-                    image[None], gt_image[None], train=False
-                ).item()
+                f_psnr = psnr(image[mask], gt_image[mask])
+                f_ssim = fused_ssim(image[None], gt_image[None], train=False).item()
+                metrics["PSNR"] += f_psnr
+                metrics["SSIM"] += f_ssim
+                f_lpips = float("nan")
                 if with_LPIPS and self.lpips is not None:
-                    metrics["LPIPS"] += self.lpips(image[None], gt_image[None]).item()
+                    f_lpips = self.lpips(image[None], gt_image[None]).item()
+                    metrics["LPIPS"] += f_lpips
+                # E1: PSNR on the 10% strongest-edge pixels of the ground truth
+                g_gt = get_lapla_norm(gt_image, self.disc_kernel, clip=False)
+                m0 = mask[0]
+                thr = torch.quantile(g_gt[m0].float()[::max(1, int(m0.sum().item()) // 1_000_000)], 0.9)
+                edge = ((g_gt >= thr) & m0).expand_as(image)
+                f_edge = psnr(image[edge], gt_image[edge])
+                metrics["PSNR_edge"] += f_edge
+                frame_rows.append({"name": keyframe.info["name"], "index": keyframe.index,
+                                   "PSNR": f_psnr, "SSIM": f_ssim, "LPIPS": f_lpips, "PSNR_edge": f_edge})
                 if out_dir != "":
                     imgs.append(image.cpu())
                     imgs_paths.append(os.path.join(out_dir, keyframe.info["name"]))
@@ -115,6 +129,7 @@ class EvaluationMixin:
                 metrics[metric] /= n_test_frames
         else:
             metrics = {}
+        self._eval_frame_rows = frame_rows
 
         if out_dir != "" and not self.args.skip_gs:
             batch_write_imgs(imgs, imgs_paths)

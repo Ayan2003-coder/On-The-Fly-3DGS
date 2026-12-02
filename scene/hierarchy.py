@@ -8,6 +8,7 @@ from simple_knn._C import distIndex2
 
 from scene.hierarchy_io import HierarchyIOMixin
 from scene.hierarchy_cut import HierarchyCutMixin
+from scene.lc_correction import StaleNodeCorrector
 
 def init_nodes(args, device):
     return {
@@ -85,6 +86,9 @@ class HierarchyStructure(HierarchyIOMixin, HierarchyCutMixin):
         # Pre-allocate active gaussians
         self.active_gaussians_capacity = self.expand_storage(self.active_gaussians, 0, 0, 2_000_000, "cuda")
 
+        # E2: loop-closure correction of CPU nodes (inactive in inference mode)
+        self.lc_corrector = None if inference_mode else StaleNodeCorrector(self, args)
+
     def release_nodes(self, nodes):
         for node in nodes.values():
             for attr in list(node.keys()):
@@ -97,6 +101,8 @@ class HierarchyStructure(HierarchyIOMixin, HierarchyCutMixin):
     def reset(self, args, inference_mode):
         if self.update_thread is not None and self.update_thread.is_alive():
             self.update_thread.join()
+        if getattr(self, "lc_corrector", None) is not None:
+            self.lc_corrector.stop()
 
         with self.update_lock:
             with self.lock:
@@ -525,6 +531,10 @@ class HierarchyStructure(HierarchyIOMixin, HierarchyCutMixin):
     # --- Inference Mode ---
 
     def enable_inference_mode(self):
+        # E2: finish pending CPU-node corrections before the active set is written back
+        if getattr(self, "lc_corrector", None) is not None:
+            self.lc_corrector.finish()
+            self.lc_corrector = None
         ## Put active Gaussians in the hierarchy
         if self.active_gaussians_count == 0:
             self.inference_mode = True
